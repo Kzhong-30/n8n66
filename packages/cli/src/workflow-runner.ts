@@ -31,6 +31,7 @@ import {
 	TimeoutExecutionCancelledError,
 	Workflow,
 } from 'n8n-workflow';
+import { createHash } from 'node:crypto';
 import PCancelable from 'p-cancelable';
 
 import { ActiveExecutions } from '@/active-executions';
@@ -47,6 +48,7 @@ import { CredentialsPermissionChecker } from '@/executions/pre-execution-checks'
 import { ExternalHooks } from '@/external-hooks';
 import { ManualExecutionService } from '@/manual-execution.service';
 import { NodeTypes } from '@/node-types';
+import { DistributedLockService, type LockOptions } from '@/services/distributed-lock.service';
 import type { ScalingService } from '@/scaling/scaling.service';
 import type { Job, JobData } from '@/scaling/scaling.types';
 import * as WorkflowExecuteAdditionalData from '@/workflow-execute-additional-data';
@@ -58,6 +60,12 @@ const STREAMING_HEARTBEAT_INTERVAL_MS = 30_000;
 
 /** JSON chunk written periodically to keep the streaming connection alive through reverse proxies */
 const STREAMING_KEEPALIVE_CHUNK = '{"type":"keepalive"}\n';
+
+/** Default lock TTL in milliseconds (5 minutes) */
+const DEFAULT_LOCK_TTL = 300_000;
+
+/** Default lock acquire timeout in milliseconds (10 seconds) */
+const DEFAULT_LOCK_ACQUIRE_TIMEOUT = 10_000;
 
 /**
  * Flush the response through the compression middleware.
@@ -74,6 +82,11 @@ function flushResponse(res: { flush?: () => void }) {
 export class WorkflowRunner {
 	private scalingService: ScalingService;
 
+	private readonly lockOptions: LockOptions = {
+		ttl: DEFAULT_LOCK_TTL,
+		acquireTimeout: DEFAULT_LOCK_ACQUIRE_TIMEOUT,
+	};
+
 	constructor(
 		private readonly logger: Logger,
 		private readonly errorReporter: ErrorReporter,
@@ -89,6 +102,7 @@ export class WorkflowRunner {
 		private readonly executionsConfig: ExecutionsConfig,
 		private readonly storageConfig: StorageConfig,
 		private readonly externalHooks: ExternalHooks,
+		private readonly distributedLockService: DistributedLockService,
 	) {}
 
 	/** The process did error */
@@ -178,6 +192,31 @@ export class WorkflowRunner {
 		this.activeExecutions.finalizeExecution(executionId);
 	}
 
+	/**
+	 * Generate a unique lock key for the workflow execution.
+	 * Uses deduplicationKey if available, otherwise generates a hash from workflowId and execution data.
+	 */
+	private getExecutionLockKey(data: IWorkflowExecutionDataProcess): string {
+		const { workflowData, deduplicationKey } = data;
+
+		if (deduplicationKey) {
+			return `execution:${workflowData.id}:${deduplicationKey}`;
+		}
+
+		const hash = createHash('sha256');
+		hash.update(workflowData.id);
+		hash.update(data.executionMode);
+
+		if (data.executionData?.executionData?.nodeExecutionStack) {
+			for (const item of data.executionData.executionData.nodeExecutionStack) {
+				hash.update(item.node.name);
+				hash.update(item.node.type);
+			}
+		}
+
+		return `execution:${workflowData.id}:${hash.digest('hex').slice(0, 16)}`;
+	}
+
 	/** Run the workflow
 	 * @param realtime This is used in queue mode to change the priority of an execution, making sure they are picked up quicker.
 	 */
@@ -188,138 +227,199 @@ export class WorkflowRunner {
 		restartExecutionId?: string,
 		responsePromise?: IDeferredPromise<IExecuteResponsePromiseData>,
 	): Promise<string> {
-		// Establish the execution context before persisting to the DB.
-		// activeExecutions.add() -> executionPersistence.create() writes
-		// data.executionData to the DB; any header masking or runtimeData
-		// population must happen before that write so the persisted record
-		// does not contain raw trigger-item data (e.g. Authorization headers).
-		// The runtimeData early-exit guard in establishExecutionContext keeps
-		// the subsequent worker-side call at workflow-execute.ts idempotent.
-		// Guard on the inner executionData: in queue mode with manual offload
-		// the outer IRunExecutionData is created with `executionData: null`
-		// so the trigger-item stack is undefined here; nothing to mask yet,
-		// the worker will establish context once it populates the stack.
-		let establishContextError: (ExecutionError & { node?: INode }) | undefined;
-		if (data.executionData?.executionData) {
-			// Deliberately lightweight: no pinData, no staticData loading,
-			// no additionalData. establishExecutionContext only needs the
-			// workflow's settings (for redactionPolicy) and node lookups.
-			// runMainProcess() builds its own fully-configured Workflow for
-			// actual execution.
-			const contextWorkflow = new Workflow({
-				id: data.workflowData.id,
-				name: data.workflowData.name,
-				nodes: data.workflowData.nodes,
-				connections: data.workflowData.connections,
-				active: data.workflowData.activeVersionId !== null,
-				nodeTypes: this.nodeTypes,
-				staticData: data.workflowData.staticData,
-				settings: data.workflowData.settings ?? {},
-			});
-			try {
-				await establishExecutionContext(
-					contextWorkflow,
-					data.executionData,
-					undefined,
-					data.executionMode,
-				);
-			} catch (error) {
-				// Masking may have failed partway through, so the trigger-item
-				// stack can still contain raw header data. Drop it before
-				// activeExecutions.add() persists the execution row.
-				data.executionData.executionData.nodeExecutionStack = [];
-				establishContextError = error as ExecutionError & { node?: INode };
-			}
-		}
-
-		// Register a new execution
-		const executionId = await this.activeExecutions.add(data, restartExecutionId);
-
-		if (establishContextError) {
-			await this.failExecution(data, executionId, establishContextError, responsePromise);
-			return executionId;
-		}
-
-		const { id: workflowId, nodes } = data.workflowData;
+		const lockKey = this.getExecutionLockKey(data);
+		let lock: Awaited<ReturnType<typeof this.distributedLockService.tryAcquire>> = null;
 
 		try {
-			await this.credentialsPermissionChecker.check(workflowId, nodes);
-		} catch (error) {
-			await this.failExecution(data, executionId, error, responsePromise);
-			return executionId;
-		}
-
-		if (responsePromise) {
-			this.activeExecutions.attachResponsePromise(executionId, responsePromise);
-		}
-
-		// Set up streaming heartbeat on the main process that holds the HTTP response.
-		// This must happen BEFORE the queue/local decision because in queue mode the
-		// execution runs on a worker process that has no access to the HTTP response.
-		let heartbeatInterval: NodeJS.Timeout | undefined;
-		if (data.streamingEnabled === true && data.httpResponse) {
-			const res = data.httpResponse;
-			heartbeatInterval = setInterval(() => {
-				if (!res.writableEnded) {
-					res.write(STREAMING_KEEPALIVE_CHUNK);
-					flushResponse(res);
-				}
-			}, STREAMING_HEARTBEAT_INTERVAL_MS);
-		}
-
-		// @TODO: Reduce to true branch once feature is stable
-		const shouldEnqueue =
-			process.env.OFFLOAD_MANUAL_EXECUTIONS_TO_WORKERS === 'true'
-				? this.executionsConfig.mode === 'queue'
-				: this.executionsConfig.mode === 'queue' && data.executionMode !== 'manual';
-
-		if (shouldEnqueue) {
-			await this.enqueueExecution(
-				executionId,
-				workflowId,
-				data,
-				loadStaticData,
-				realtime,
-				restartExecutionId,
+			this.logger.debug(
+				`Attempting to acquire distributed lock for workflow execution: ${lockKey}`,
 			);
-		} else {
-			await this.runMainProcess(executionId, data, loadStaticData, restartExecutionId);
+
+			lock = await this.distributedLockService.tryAcquire(lockKey, this.lockOptions);
+
+			if (!lock) {
+				this.logger.warn(
+					`Failed to acquire distributed lock for workflow execution: ${lockKey}. Another execution may already be running.`,
+				);
+
+				let existingExecutionId: string | undefined;
+				try {
+					const existingExecutions = await this.executionRepository.findLatestExecutions(
+						data.workflowData.id,
+						{ limit: 1 },
+					);
+					if (existingExecutions.length > 0) {
+						existingExecutionId = existingExecutions[0].id;
+					}
+				} catch (e) {
+					this.logger.debug('Could not find existing execution', { error: (e as Error).message });
+				}
+
+				if (existingExecutionId) {
+					this.logger.info(
+						`Returning existing execution ID ${existingExecutionId} instead of creating duplicate`,
+					);
+					return existingExecutionId;
+				}
+
+				this.logger.info(`Waiting for lock to be released: ${lockKey}`);
+				lock = await this.distributedLockService.acquire(lockKey, this.lockOptions);
+			}
+
+			this.logger.debug(
+				`Successfully acquired distributed lock for workflow execution: ${lockKey}`,
+			);
+		} catch (error) {
+			this.logger.warn(
+				`Distributed lock service unavailable for ${lockKey}: ${(error as Error).message}. Continuing without lock.`,
+			);
 		}
 
-		// only run these when not in queue mode or when the execution is manual,
-		// since these calls are now done by the worker directly
-		if (
-			this.executionsConfig.mode !== 'queue' ||
-			this.instanceSettings.instanceType === 'worker' ||
-			data.executionMode === 'manual' ||
-			data.executionMode === 'chat'
-		) {
-			const postExecutePromise = this.activeExecutions.getPostExecutePromise(executionId);
-			postExecutePromise.catch((error) => {
-				if (error instanceof ExecutionCancelledError) return;
-				this.errorReporter.error(error, {
-					extra: { executionId, workflowId },
+		try {
+			// Establish the execution context before persisting to the DB.
+			// activeExecutions.add() -> executionPersistence.create() writes
+			// data.executionData to the DB; any header masking or runtimeData
+			// population must happen before that write so the persisted record
+			// does not contain raw trigger-item data (e.g. Authorization headers).
+			// The runtimeData early-exit guard in establishExecutionContext keeps
+			// the subsequent worker-side call at workflow-execute.ts idempotent.
+			// Guard on the inner executionData: in queue mode with manual offload
+			// the outer IRunExecutionData is created with `executionData: null`
+			// so the trigger-item stack is undefined here; nothing to mask yet,
+			// the worker will establish context once it populates the stack.
+			let establishContextError: (ExecutionError & { node?: INode }) | undefined;
+			if (data.executionData?.executionData) {
+				// Deliberately lightweight: no pinData, no staticData loading,
+				// no additionalData. establishExecutionContext only needs the
+				// workflow's settings (for redactionPolicy) and node lookups.
+				// runMainProcess() builds its own fully-configured Workflow for
+				// actual execution.
+				const contextWorkflow = new Workflow({
+					id: data.workflowData.id,
+					name: data.workflowData.name,
+					nodes: data.workflowData.nodes,
+					connections: data.workflowData.connections,
+					active: data.workflowData.activeVersionId !== null,
+					nodeTypes: this.nodeTypes,
+					staticData: data.workflowData.staticData,
+					settings: data.workflowData.settings ?? {},
 				});
-				this.logger.error('There was an error in the post-execution promise', {
-					error,
+				try {
+					await establishExecutionContext(
+						contextWorkflow,
+						data.executionData,
+						undefined,
+						data.executionMode,
+					);
+				} catch (error) {
+					// Masking may have failed partway through, so the trigger-item
+					// stack can still contain raw header data. Drop it before
+					// activeExecutions.add() persists the execution row.
+					data.executionData.executionData.nodeExecutionStack = [];
+					establishContextError = error as ExecutionError & { node?: INode };
+				}
+			}
+
+			// Register a new execution
+			const executionId = await this.activeExecutions.add(data, restartExecutionId);
+
+			if (establishContextError) {
+				await this.failExecution(data, executionId, establishContextError, responsePromise);
+				return executionId;
+			}
+
+			const { id: workflowId, nodes } = data.workflowData;
+
+			try {
+				await this.credentialsPermissionChecker.check(workflowId, nodes);
+			} catch (error) {
+				await this.failExecution(data, executionId, error, responsePromise);
+				return executionId;
+			}
+
+			if (responsePromise) {
+				this.activeExecutions.attachResponsePromise(executionId, responsePromise);
+			}
+
+			// Set up streaming heartbeat on the main process that holds the HTTP response.
+			// This must happen BEFORE the queue/local decision because in queue mode the
+			// execution runs on a worker process that has no access to the HTTP response.
+			let heartbeatInterval: NodeJS.Timeout | undefined;
+			if (data.streamingEnabled === true && data.httpResponse) {
+				const res = data.httpResponse;
+				heartbeatInterval = setInterval(() => {
+					if (!res.writableEnded) {
+						res.write(STREAMING_KEEPALIVE_CHUNK);
+						flushResponse(res);
+					}
+				}, STREAMING_HEARTBEAT_INTERVAL_MS);
+			}
+
+			// @TODO: Reduce to true branch once feature is stable
+			const shouldEnqueue =
+				process.env.OFFLOAD_MANUAL_EXECUTIONS_TO_WORKERS === 'true'
+					? this.executionsConfig.mode === 'queue'
+					: this.executionsConfig.mode === 'queue' && data.executionMode !== 'manual';
+
+			if (shouldEnqueue) {
+				await this.enqueueExecution(
 					executionId,
 					workflowId,
-					workflowName: data.workflowData.name,
-					...(data.projectId && { projectId: data.projectId }),
-					...(data.projectName && { projectName: data.projectName }),
+					data,
+					loadStaticData,
+					realtime,
+					restartExecutionId,
+				);
+			} else {
+				await this.runMainProcess(executionId, data, loadStaticData, restartExecutionId);
+			}
+
+			// only run these when not in queue mode or when the execution is manual,
+			// since these calls are now done by the worker directly
+			if (
+				this.executionsConfig.mode !== 'queue' ||
+				this.instanceSettings.instanceType === 'worker' ||
+				data.executionMode === 'manual' ||
+				data.executionMode === 'chat'
+			) {
+				const postExecutePromise = this.activeExecutions.getPostExecutePromise(executionId);
+				postExecutePromise.catch((error) => {
+					if (error instanceof ExecutionCancelledError) return;
+					this.errorReporter.error(error, {
+						extra: { executionId, workflowId },
+					});
+					this.logger.error('There was an error in the post-execution promise', {
+						error,
+						executionId,
+						workflowId,
+						workflowName: data.workflowData.name,
+						...(data.projectId && { projectId: data.projectId }),
+						...(data.projectName && { projectName: data.projectName }),
+					});
 				});
-			});
-		}
+			}
 
-		// Clean up the streaming heartbeat when the execution finishes
-		if (heartbeatInterval) {
-			const postExecutePromise = this.activeExecutions.getPostExecutePromise(executionId);
-			void postExecutePromise.finally(() => {
-				clearInterval(heartbeatInterval);
-			});
-		}
+			// Clean up the streaming heartbeat when the execution finishes
+			if (heartbeatInterval) {
+				const postExecutePromise = this.activeExecutions.getPostExecutePromise(executionId);
+				void postExecutePromise.finally(() => {
+					clearInterval(heartbeatInterval);
+				});
+			}
 
-		return executionId;
+			return executionId;
+		} finally {
+			if (lock) {
+				try {
+					await lock.release();
+					this.logger.debug(`Released distributed lock for workflow execution: ${lockKey}`);
+				} catch (error) {
+					this.logger.warn(
+						`Failed to release distributed lock for workflow execution: ${lockKey}: ${(error as Error).message}`,
+					);
+				}
+			}
+		}
 	}
 
 	/** Run the workflow in current process */

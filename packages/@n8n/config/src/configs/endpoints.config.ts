@@ -85,7 +85,7 @@ class PrometheusMetricsConfig {
 export class EndpointsConfig {
 	/** Maximum request payload size in MiB for the API. */
 	@Env('N8N_PAYLOAD_SIZE_MAX')
-	payloadSizeMax: number = 16;
+	payloadSizeMax: number = 50;
 
 	/** Maximum size in MiB for a single file in multipart/form-data webhook payloads. */
 	@Env('N8N_FORMDATA_FILE_SIZE_MAX')
